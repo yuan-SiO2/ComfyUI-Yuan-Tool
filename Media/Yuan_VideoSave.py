@@ -595,6 +595,19 @@ def _as_bool(value, default=False) -> bool:
     return bool(value)
 
 
+def _normalize_filename_prefix(value, default: str = "Yuan Video/ComfyUI") -> str:
+    """把文件名前缀规范成输出目录内的相对路径。
+
+    get_save_image_path 不允许绝对路径：前缀以 "/" 开头时 os.path.join 会丢弃
+    输出目录，直接报「Saving image outside the output folder is not allowed」。
+    这里统一去掉盘符、开头的斜杠以及 ".." / "." 等越界片段。
+    """
+    text = str(value or "").replace("\\", "/").strip()
+    text = re.sub(r"^[A-Za-z]:", "", text)
+    parts = [part for part in text.split("/") if part not in ("", ".", "..")]
+    return "/".join(parts) or default
+
+
 def apply_format_widgets(record, kwargs):
     video_format = _read_format_file(record["path"])
     if video_format is None:
@@ -998,7 +1011,7 @@ class YuanVideoSave:
             available = "、".join(item["label"] for item in _format_records()[0])
             raise ValueError(f"未知的输出格式“{输出格式}”。可用格式：{available}")
 
-        文件名前缀 = str(文件名前缀 or "Yuan Video/ComfyUI").strip() or "Yuan Video/ComfyUI"
+        文件名前缀 = _normalize_filename_prefix(文件名前缀)
         first_image = frames[0]
         if not torch.is_tensor(first_image):
             first_image = torch.as_tensor(first_image)
