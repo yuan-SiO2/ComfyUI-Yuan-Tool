@@ -1,6 +1,6 @@
 // 「选项」节点（YuanPrimitive）：COMBO 输入展开为 Yes/No 互斥开关写回目标节点，非 COMBO 保持原生行为。
 const { app } = window.comfyAPI.app;
-import { setSlotName } from "./Yuan_Common.js";
+import { setSlotName, addSwitchWidget } from "./Yuan_Common.js";
 
 
 const YUAN_PRIMITIVE_TYPE = "YuanPrimitive";
@@ -103,27 +103,24 @@ app.registerExtension({
                         label === String(current) ||
                         (Array.isArray(current) && current.map(String).includes(label));
                     if (isOn) anyOn = true;
-                    const toggle = this.addWidget("toggle", label, isOn, (v) => {
+                    const toggle = addSwitchWidget(this, label, isOn, (v) => {
                         if (v) {
                             // 互斥：打开当前开关时关闭其余所有开关
                             for (const w of this.widgets) {
-                                if (w !== toggle && w.type === "toggle" && w.value) {
+                                if (w !== toggle && w.__yuanSwitch && w.value) {
                                     w.value = false;
                                 }
                             }
                         }
                         this.applyToGraph();
                     });
-                    toggle.options = toggle.options || {};
-                    toggle.options.on = "Yes";
-                    toggle.options.off = "No";
                     if (!first) first = toggle;
                 }
                 // 当前值不在选项中时，默认打开第一个开关，保证始终有选中值（与原生 combo 默认取首个选项一致）
                 if (first && !anyOn && options.length) first.value = true;
                 // 选项为空时保留一个占位 widget（applyToGraph 依赖 widgets[0] 存在）
                 if (!first) {
-                    first = this.addWidget("toggle", "", false, () => {});
+                    first = addSwitchWidget(this, "__yuan_placeholder", false, () => {});
                 }
                 return first;
             }
@@ -132,7 +129,7 @@ app.registerExtension({
             _getSelectedOption() {
                 if (!this.widgets) return null;
                 for (const w of this.widgets) {
-                    if (w.type === "toggle" && w.value) return w.name;
+                    if (w.__yuanSwitch && w.value) return w.name;
                 }
                 return null;
             }

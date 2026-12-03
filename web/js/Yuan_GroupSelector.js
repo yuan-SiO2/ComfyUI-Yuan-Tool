@@ -2,10 +2,17 @@
 // 自动收集当前工作流（含子图）里的全部组，为每个组画一行开关：
 //   · 点击行内任意位置（行尾箭头以外）＝ 把该组内所有节点切到「旁路」或「启用」；
 //   · 点击行尾箭头 ＝ 定位并缩放到该组。
+//   · 输出端口「已开启分组」＝ 当前处于「开」的分组名（纯文本，多开时逗号连接），
+//     自动把文本写回相连的输入控件；目标输入本身没有控件（ANY / forceInput）时，
+//     会自动补一个同名文本控件承载值，保证执行时该输入不缺值。
 //
 // 代码隔离说明：本文件与 rgthree 完全独立，不 import / 不引用它的任何模块、全局变量或节点类型，
-// 只使用 ComfyUI 前端公开的 LiteGraph API（onDrawForeground / onMouseDown 等），
+// 只使用 ComfyUI 前端公开的 LiteGraph API（onDrawForeground / onMouseDown / addDOMWidget 等），
 // 因此可与 ComfyUI-rgthree 同时安装，互不影响。
+//
+// 双渲染器说明：Nodes 2.0（Vue 渲染）不调用节点级的 onDrawForeground，画布自绘内容不会显示。
+// 因此 V3 下改用 DOM widget 绘制同样的列表（点击行切换旁路、行尾箭头定位），
+// 经典画布模式仍走原来的 canvas 自绘，两种模式的观感与交互保持一致。
 
 /* ------------------------------ 常量 ------------------------------ */
 
@@ -23,7 +30,8 @@ const YUAN_GROUP_SELECTOR_MODULE = "custom_nodes." + (
 const YUAN_GROUP_SELECTOR_DESCRIPTION =
     "自动收集当前工作流（含子图）中的全部组，为每个组生成一行开关：" +
     "点击行内任意位置即把组内所有节点切换为旁路 / 启用，点击行尾箭头可定位并缩放到该组。" +
-    "支持按位置、名称或自定义字母排序，按颜色 / 标题过滤，以及「最多一个」「始终一个」互斥限制。";
+    "支持按位置、名称或自定义字母排序，按颜色 / 标题过滤，以及「最多一个」「始终一个」互斥限制。" +
+    "右侧输出「已开启分组」文本，可连接到控件输入或任意输入。";
 
 const MODE_ALWAYS = 0; // LiteGraph.ALWAYS（正常执行）
 const MODE_BYPASS = 4; // ComfyUI 的 bypass
@@ -73,14 +81,25 @@ const LEGACY_PROPERTY_VALUES = {
 const REFRESH_INTERVAL = 400;
 
 // 行布局（单位：像素，坐标系原点在节点主体左上角）
-// 尺寸整体按「开关直径 26px（原 13px 的 2 倍）」放大，其余间距同步放大，保持观感比例
-const ROW_HEIGHT = 40; // 每行高度（原 22）
+// 开关圆点直径 48px（原 26px），行高与箭头同步加大，保持观感比例
+const ROW_HEIGHT = 64; // 每行高度（开关 / 箭头放大后同步加高）
 const ROW_PADDING = 6; // 主体上下留白
 const ROW_MARGIN = 12; // 每行左右留白
-const NAV_WIDTH = 40; // 行尾定位箭头热区宽度（含分隔线）
-const TOGGLE_RADIUS = 13; // 开关圆点半径（原 6.5，直径翻倍）
-const ROW_FONT_SIZE = 17; // 行内文字字号（原 13）
+const NAV_WIDTH = 72; // 行尾定位箭头热区宽度（含分隔线）
+const TOGGLE_RADIUS = 24; // 开关圆点半径（直径 48）
+const ROW_FONT_SIZE = 20; // 行内文字字号
+const TOGGLE_ON_COLOR = "#A855F7"; // 开启状态：紫色
 const MIN_WIDTH = 320; // 节点最小宽度（放大后留足标题空间）
+
+// Nodes 2.0（Vue 渲染）下用 DOM widget 承载列表；经典画布模式保持隐藏，只走 canvas 自绘
+const DOM_WIDGET_NAME = "分组开关";
+const DOM_WIDGET_TYPE = "yuan_group_list";
+
+// 输出端口：文本＝当前处于「开」的分组名（多开时用逗号连接）
+const OUTPUT_NAME = "已开启分组";
+const OUTPUT_TYPE = "STRING";
+// 经典画布下输出端口画在主体顶部（约 14px 处），列表整体下移给它让位
+const SLOT_TOP = 20;
 
 /* ------------------------------ 基础工具 ------------------------------ */
 
@@ -106,6 +125,33 @@ function isLowQuality() {
     const canvas = getApp()?.canvas;
     if (canvas?.low_quality !== undefined) return !!canvas.low_quality;
     return (canvas?.ds?.scale ?? 1) <= 0.5;
+}
+
+/**
+ * 前端是否处于 Nodes 2.0（Vue 渲染）模式。
+ * 以 LiteGraph 的开关为准（切换设置时会立刻更新）；读不到开关时再看页面里有没有
+ * comfy-node 元素（最多每 500ms 探测一次，避免每帧都查 DOM）。
+ */
+let vueNodesProbe = { at: 0, value: false };
+function isVueNodesMode() {
+    const flag = window.LiteGraph?.vueNodesMode;
+    if (flag === true) return true;
+    if (flag === false) return false;
+    const now = Date.now();
+    if (now - vueNodesProbe.at > 500) {
+        vueNodesProbe.at = now;
+        try {
+            vueNodesProbe.value = !!document.querySelector("comfy-node");
+        } catch (_) {
+            vueNodesProbe.value = false;
+        }
+    }
+    return vueNodesProbe.value;
+}
+
+/** 取 LiteGraph 的主题色，缺省时回退到经典深色。 */
+function liteColor(name, fallback) {
+    return window.LiteGraph?.[name] ?? fallback;
 }
 
 /** 文本太长时截断并加省略号（需要与绘制使用同一字体）。 */
@@ -333,6 +379,113 @@ function focusGroup(group) {
     }
 }
 
+/* ------------------------------ 输出端口 ------------------------------ */
+
+/** 经典画布下为输出端口预留的顶部空间（Nodes 2.0 由 DOM 头部布局自动让位）。 */
+function classicInset(node) {
+    if (!node?.outputs?.length) return 0;
+    return isVueNodesMode() ? 0 : SLOT_TOP;
+}
+
+/** 确保节点上有「已开启分组」输出端口（旧工作流载入后补一个）。返回端口索引。 */
+function ensureOutput(node) {
+    if (!node) return -1;
+    if (!Array.isArray(node.outputs)) node.outputs = [];
+
+    let index = node.outputs.findIndex((slot) => slot && (slot.__yuanOutput || slot.name === OUTPUT_NAME));
+    if (index === -1 && typeof node.addOutput === "function") {
+        const added = node.addOutput(OUTPUT_NAME, OUTPUT_TYPE);
+        index = added ? node.outputs.indexOf(added) : node.outputs.length - 1;
+    }
+    if (index < 0) index = node.__yuanOutputSlot ?? -1;
+
+    const slot = node.outputs[index];
+    if (slot) {
+        slot.__yuanOutput = true;
+        if (slot.name !== OUTPUT_NAME) slot.name = OUTPUT_NAME;
+        if (slot.type !== OUTPUT_TYPE) slot.type = OUTPUT_TYPE;
+    }
+    node.__yuanOutputSlot = index;
+    return index;
+}
+
+/** 收集某个输出端口上的连线（V3 的 graph.links 是 Map/Proxy，V2 是数组或对象）。 */
+function outputLinksOf(node, slot) {
+    const graph = node?.graph;
+    const links = graph?.links;
+    const result = [];
+    if (!graph || !links || slot < 0) return result;
+
+    const collect = (link) => {
+        if (!link) return;
+        const originId = link.origin_id ?? link.originId;
+        const originSlot = link.origin_slot ?? link.originSlot;
+        if (originId === node.id && originSlot === slot) result.push(link);
+    };
+
+    if (typeof links.values === "function") {
+        for (const link of links.values()) collect(link);
+        return result;
+    }
+    // 旧版：从端口镜像拿连线 id，再到 links 容器里取对象
+    for (const item of node.outputs?.[slot]?.links ?? []) {
+        const id = typeof item === "object" ? item?.id : item;
+        collect(typeof links.get === "function" ? links.get(id) : links[id]);
+    }
+    return result;
+}
+
+/** 当前「开」的分组名（多开时按行序用逗号连接）。 */
+function enabledGroupTitle(node) {
+    return rowsOf(node)
+        .filter((row) => row.toggled)
+        .map((row) => row.title)
+        .join(",");
+}
+
+/** 目标输入对应的控件（带控件的输入、提升自图的控件）。 */
+function targetWidgetOf(targetNode, input) {
+    const widgetName = input?.widget?.name || input?.name;
+    return targetNode?.widgets?.find((item) => item.name === widgetName) ?? null;
+}
+
+/**
+ * 取承载文本的控件；输入本身没有控件时（ANY / forceInput 等），补一个同名文本控件。
+ * 提示词会把控件值当作该输入的字面值，否则纯前端虚拟节点的连线会被丢弃，
+ * 执行时报「必需的输入插槽没有连接」。
+ */
+function ensureCarrierWidget(targetNode, input, text) {
+    const existing = targetWidgetOf(targetNode, input);
+    if (existing) return existing;
+    if (typeof targetNode.addWidget !== "function") return null;
+    const type = `${input.type ?? ""}`.toUpperCase();
+    if (type !== "STRING" && type !== "ANY" && type !== "*") return null;
+    const widget = targetNode.addWidget("text", input.name, text, () => {}, {});
+    if (widget) widget.__yuanCarrier = true;
+    return widget;
+}
+
+/**
+ * 把「已开启分组」文本写入与本节点输出相连的目标控件。
+ * 本节点是纯前端虚拟节点，不会进入执行提示词；和官方 Primitive 一样，
+ * 需要在值变化时主动回填到目标输入对应的控件上。
+ */
+function syncOutput(node) {
+    const slot = ensureOutput(node);
+    if (slot < 0) return;
+    const text = enabledGroupTitle(node);
+    for (const link of outputLinksOf(node, slot)) {
+        const targetNode = node.graph?.getNodeById?.(link.target_id);
+        const input = targetNode?.inputs?.[link.target_slot];
+        if (!targetNode || !input) continue;
+        const widget = ensureCarrierWidget(targetNode, input, text);
+        if (!widget) continue;
+        if (`${widget.value ?? ""}` === text) continue;
+        widget.value = text;
+        if (typeof widget.callback === "function") widget.callback(widget.value);
+    }
+}
+
 /* ------------------------------ 选组状态 ------------------------------ */
 
 /** 视图中需要显示的组（排序 + 过滤）。 */
@@ -412,15 +565,15 @@ function setRowMode(node, row, force, skipOthers) {
 
 /* ------------------------------ 尺寸与绘制 ------------------------------ */
 
-/** 行数对应的主体高度。 */
-function contentHeight(count) {
-    return ROW_PADDING * 2 + Math.max(1, count) * ROW_HEIGHT;
+/** 行数对应的主体高度（inset 为输出端口预留的顶部空间）。 */
+function contentHeight(count, inset = 0) {
+    return inset + ROW_PADDING * 2 + Math.max(1, count) * ROW_HEIGHT;
 }
 
 /** 根据行数调整节点尺寸（首次只放大，之后随行数精确收缩）。 */
 function arrangeSize(node, count) {
     if (!node?.size) return;
-    const needHeight = contentHeight(count);
+    const needHeight = contentHeight(count, classicInset(node));
     const first = node.__yuanArranged !== true;
     const countChanged = node.__yuanRowCount !== count;
     const width = Math.max(node.size[0] ?? 0, MIN_WIDTH);
@@ -433,8 +586,8 @@ function arrangeSize(node, count) {
 }
 
 /** 第 index 行的顶边 Y。 */
-function rowTop(index) {
-    return ROW_PADDING + index * ROW_HEIGHT;
+function rowTop(index, inset = 0) {
+    return inset + ROW_PADDING + index * ROW_HEIGHT;
 }
 
 /** 行尾的定位箭头（tipX 是箭头尖端，half 是箭头半高，其余尺寸按比例推）。 */
@@ -456,9 +609,9 @@ function drawNavArrow(ctx, tipX, midY, half) {
 }
 
 /** 画一行。 */
-function drawRow(ctx, node, row, index) {
+function drawRow(ctx, node, row, index, inset = 0) {
     const width = node.size[0];
-    const top = rowTop(index);
+    const top = rowTop(index, inset);
     const lowQuality = isLowQuality();
     const outline = window.LiteGraph?.WIDGET_OUTLINE_COLOR ?? "#666";
     const background = window.LiteGraph?.WIDGET_BGCOLOR ?? "#222";
@@ -500,7 +653,7 @@ function drawRow(ctx, node, row, index) {
 
     // 开关圆点（直径 = TOGGLE_RADIUS * 2）
     const toggleX = cursor - TOGGLE_RADIUS - 8;
-    ctx.fillStyle = row.toggled ? "#89A" : "#333";
+    ctx.fillStyle = row.toggled ? TOGGLE_ON_COLOR : "#333";
     ctx.beginPath();
     ctx.arc(toggleX, midY, TOGGLE_RADIUS, 0, Math.PI * 2);
     ctx.fill();
@@ -536,7 +689,180 @@ function drawEmptyHint(ctx, node) {
     ctx.textBaseline = "middle";
     ctx.fillStyle = window.LiteGraph?.WIDGET_SECONDARY_TEXT_COLOR ?? "#999";
     const labelX = ROW_MARGIN + 14;
-    ctx.fillText(fitString(ctx, "当前工作流没有分组", width - labelX - ROW_MARGIN), labelX, ROW_PADDING + ROW_HEIGHT * 0.5);
+    ctx.fillText(
+        fitString(ctx, "当前工作流没有分组", width - labelX - ROW_MARGIN),
+        labelX,
+        ROW_PADDING + classicInset(node) + ROW_HEIGHT * 0.5
+    );
+}
+
+/* --------------------------- Nodes 2.0 DOM 列表 --------------------------- */
+
+/** 建一行 DOM 元素：与 canvas 自绘的布局保持一致（行高、开关、行尾定位箭头）。 */
+function buildDomRow(node, row, index, showNav) {
+    const outline = liteColor("WIDGET_OUTLINE_COLOR", "#666");
+    const background = liteColor("WIDGET_BGCOLOR", "#222");
+    const textColor = liteColor("WIDGET_TEXT_COLOR", "#DDD");
+    const secondaryColor = liteColor("WIDGET_SECONDARY_TEXT_COLOR", "#999");
+
+    const rowEl = document.createElement("div");
+    rowEl.title = row.title || "（未命名分组）";
+    Object.assign(rowEl.style, {
+        display: "flex",
+        alignItems: "center",
+        height: `${ROW_HEIGHT}px`,
+        padding: `0 ${ROW_MARGIN}px`,
+        boxSizing: "border-box",
+        cursor: "pointer",
+        userSelect: "none",
+    });
+
+    const bar = document.createElement("div");
+    Object.assign(bar.style, {
+        display: "flex",
+        alignItems: "center",
+        width: "100%",
+        height: `${ROW_HEIGHT - 8}px`,
+        boxSizing: "border-box",
+        borderRadius: `${(ROW_HEIGHT - 8) / 2}px`,
+        background,
+        border: `1px solid ${outline}`,
+        overflow: "hidden",
+    });
+
+    const label = document.createElement("span");
+    label.textContent = row.title || "（未命名分组）";
+    Object.assign(label.style, {
+        flex: "1 1 auto",
+        minWidth: "0",
+        paddingLeft: "14px",
+        overflow: "hidden",
+        whiteSpace: "nowrap",
+        textOverflow: "ellipsis",
+        fontSize: `${ROW_FONT_SIZE}px`,
+        color: row.toggled ? textColor : secondaryColor,
+    });
+
+    const state = document.createElement("span");
+    state.textContent = row.toggled ? "开" : "关";
+    Object.assign(state.style, {
+        flex: "0 0 auto",
+        marginRight: "8px",
+        fontSize: `${ROW_FONT_SIZE}px`,
+        color: row.toggled ? textColor : secondaryColor,
+    });
+
+    const dot = document.createElement("span");
+    Object.assign(dot.style, {
+        flex: "0 0 auto",
+        width: `${TOGGLE_RADIUS * 2}px`,
+        height: `${TOGGLE_RADIUS * 2}px`,
+        marginRight: "8px",
+        boxSizing: "border-box",
+        borderRadius: "50%",
+        background: row.toggled ? TOGGLE_ON_COLOR : "#333",
+        border: `1px solid ${outline}`,
+    });
+
+    bar.append(label, state, dot);
+
+    if (showNav) {
+        const nav = document.createElement("span");
+        nav.dataset.yuanNav = "1";
+        Object.assign(nav.style, {
+            flex: "0 0 auto",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            width: `${NAV_WIDTH}px`,
+            height: "100%",
+            boxSizing: "border-box",
+            borderLeft: `1px solid ${outline}`,
+        });
+        nav.innerHTML = '<svg width="30" height="30" viewBox="0 0 20 20" aria-hidden="true">'
+            + '<path d="M4 8h7V4.5l6 5.5-6 5.5V12H4z" fill="#89A"/></svg>';
+        bar.appendChild(nav);
+    }
+
+    rowEl.appendChild(bar);
+
+    rowEl.addEventListener("click", (event) => {
+        // 行数据每轮刷新都会重建，这里按索引取最新一行
+        const current = rowsOf(node)[index];
+        if (!current) return;
+        event.stopPropagation();
+        const target = event.target instanceof Element ? event.target : null;
+        if (showNav && target?.closest("[data-yuan-nav]")) {
+            focusGroup(current.group);
+        } else {
+            setRowMode(node, current, null, false);
+            refresh(node);
+        }
+    });
+
+    return rowEl;
+}
+
+/** 空状态提示（DOM 版）。 */
+function buildDomEmptyHint() {
+    const hint = document.createElement("div");
+    hint.textContent = "当前工作流没有分组";
+    Object.assign(hint.style, {
+        display: "flex",
+        alignItems: "center",
+        height: `${ROW_HEIGHT}px`,
+        padding: `0 ${ROW_MARGIN + 14}px`,
+        boxSizing: "border-box",
+        fontSize: `${ROW_FONT_SIZE}px`,
+        color: liteColor("WIDGET_SECONDARY_TEXT_COLOR", "#999"),
+    });
+    return hint;
+}
+
+/** 按最新的行数据重建 DOM 列表（仅在内容签名变化时调用）。 */
+function rebuildDomRows(node, showNav) {
+    const listEl = node.__yuanDomList;
+    if (!listEl) return;
+    const rows = rowsOf(node);
+    listEl.replaceChildren(
+        ...(rows.length
+            ? rows.map((row, index) => buildDomRow(node, row, index, showNav))
+            : [buildDomEmptyHint()])
+    );
+}
+
+/** 懒创建 DOM widget（只在 Nodes 2.0 下需要）。 */
+function ensureDomWidget(node) {
+    if (node.__yuanDomWidget) return node.__yuanDomWidget;
+    if (typeof node.addDOMWidget !== "function") return null;
+
+    const listEl = document.createElement("div");
+    Object.assign(listEl.style, {
+        display: "flex",
+        flexDirection: "column",
+        width: "100%",
+        padding: `${ROW_PADDING}px 0`,
+        boxSizing: "border-box",
+        fontSize: `${ROW_FONT_SIZE}px`,
+        fontFamily: "inherit",
+    });
+
+    const widget = node.addDOMWidget(DOM_WIDGET_NAME, DOM_WIDGET_TYPE, listEl, {
+        serialize: false,
+        hideOnZoom: false,
+    });
+    if (!widget) return null;
+
+    // 经典模式兜底尺寸；V3 下由 DOM 内容实测高度，不依赖这里的返回值
+    widget.computeSize = (width) => [
+        Math.max(Number(width) || 0, MIN_WIDTH),
+        contentHeight(rowsOf(node).length, classicInset(node)),
+    ];
+
+    node.__yuanDomWidget = widget;
+    node.__yuanDomList = listEl;
+    node.__yuanDomSignature = null;
+    return widget;
 }
 
 /* ------------------------------ 刷新逻辑 ------------------------------ */
@@ -553,13 +879,37 @@ function refresh(node) {
         toggled: groupHasActiveNode(group),
     }));
 
-    // 内容没变化时不必重绘
-    const signature = node.__yuanRows.map((row) => `${row.title}\u0001${row.toggled ? 1 : 0}`).join("\u0002");
-    arrangeSize(node, node.__yuanRows.length);
+    const showNav = propOn(node, PROP_SHOW_NAV);
+    // 内容没变化时不必重绘；「显示定位箭头」也进签名，属性面板切换后立即生效
+    const signature = node.__yuanRows.map((row) => `${row.title}\u0001${row.toggled ? 1 : 0}`).join("\u0002")
+        + `\u0003${showNav ? 1 : 0}`;
+
+    const vueMode = isVueNodesMode();
+    const modeChanged = node.__yuanVueMode !== vueMode;
+    node.__yuanVueMode = vueMode;
+    if (vueMode) {
+        // Nodes 2.0 不调用节点级 onDrawForeground：改由 DOM widget 承载列表
+        const widget = ensureDomWidget(node);
+        if (widget) widget.hidden = false;
+        if (node.__yuanDomSignature !== signature) {
+            node.__yuanDomSignature = signature;
+            rebuildDomRows(node, showNav);
+        }
+    } else {
+        // 经典画布模式保持原有自绘；DOM widget 隐藏，避免与画布内容重叠
+        if (node.__yuanDomWidget) node.__yuanDomWidget.hidden = true;
+        // 从 DOM 模式切回来时按行数重排一次高度，避免残留 V3 的尺寸
+        if (modeChanged) node.__yuanRowCount = -1;
+        arrangeSize(node, node.__yuanRows.length);
+    }
+
     if (signature !== node.__yuanSignature) {
         node.__yuanSignature = signature;
         node.setDirtyCanvas?.(true, true);
     }
+
+    // 每轮都同步：新连线立即回填
+    syncOutput(node);
 }
 
 /* ------------------------------ 轮询服务 ------------------------------ */
@@ -633,19 +983,22 @@ function createGroupSelectorClass(Base) {
             }
 
             this.__yuanRows = [];
-            this.size = [MIN_WIDTH, contentHeight(0)];
+            // 输出端口：文本＝当前「开」的分组名；经典画布下列表顶部要为端口留白
+            ensureOutput(this);
+            this.size = [MIN_WIDTH, contentHeight(0, classicInset(this))];
         }
 
         /** 尺寸跟随行数（高度不包含标题）。 */
         computeSize(out) {
             const size = out ?? [0, 0];
             size[0] = Math.max(this.size?.[0] ?? 0, MIN_WIDTH);
-            size[1] = contentHeight(this.__yuanRows?.length ?? 0);
+            size[1] = contentHeight(this.__yuanRows?.length ?? 0, classicInset(this));
             return size;
         }
 
         onAdded(graph) {
             super.onAdded?.(graph);
+            ensureOutput(this);
             attachNode(this);
         }
 
@@ -655,19 +1008,36 @@ function createGroupSelectorClass(Base) {
         }
 
         onConfigure(info) {
+            super.onConfigure?.(info);
+            // 旧工作流里没有这个输出端口：载入后补一个
+            ensureOutput(this);
             // 载入工作流后重新按行数整理一次尺寸
             migrateLegacyProperties(this);
             this.__yuanArranged = false;
             this.__yuanSignature = null;
+            this.__yuanDomSignature = null;
             setTimeout(() => refresh(this), 0);
-            super.onConfigure?.(info);
+        }
+
+        /** 提交前前端会调用虚拟节点的 applyToGraph：确保当前分组名写进目标控件。 */
+        applyToGraph() {
+            syncOutput(this);
+        }
+
+        onConnectionsChange(type, index, connected, linkInfo, slotInfo) {
+            super.onConnectionsChange?.(type, index, connected, linkInfo, slotInfo);
+            // 输出端口新接线时立刻回填，不必等下一轮刷新
+            if (index === this.__yuanOutputSlot) syncOutput(this);
         }
 
         onDrawForeground(ctx) {
             if (this.flags?.collapsed) return;
+            // Nodes 2.0 下列表由 DOM widget 绘制；只有 DOM widget 没建起来时才退回画布自绘
+            if (isVueNodesMode() && this.__yuanDomWidget) return;
             const rows = rowsOf(this);
             // 行超出主体高度时不画（用户手动拖得太小时以内容高度为准）
-            const limit = Math.floor((this.size[1] - ROW_PADDING * 2) / ROW_HEIGHT);
+            const inset = classicInset(this);
+            const limit = Math.floor((this.size[1] - ROW_PADDING * 2 - inset) / ROW_HEIGHT);
             const count = Math.min(rows.length, Math.max(limit, 0));
             if (!rows.length) {
                 drawEmptyHint(ctx, this);
@@ -676,7 +1046,7 @@ function createGroupSelectorClass(Base) {
             ctx.save();
             ctx.font = `normal ${ROW_FONT_SIZE}px ${window.LiteGraph?.NODE_FONT ?? "sans-serif"}`;
             ctx.textBaseline = "middle";
-            for (let i = 0; i < count; i++) drawRow(ctx, this, rows[i], i);
+            for (let i = 0; i < count; i++) drawRow(ctx, this, rows[i], i, inset);
             ctx.restore();
         }
 
@@ -688,10 +1058,11 @@ function createGroupSelectorClass(Base) {
             const localX = pos[0];
             const localY = pos[1];
             if (localX < ROW_MARGIN || localX > width - ROW_MARGIN) return false;
-            if (localY < ROW_PADDING) return false;
-            const index = Math.floor((localY - ROW_PADDING) / ROW_HEIGHT);
+            const inset = classicInset(this);
+            if (localY < ROW_PADDING + inset) return false;
+            const index = Math.floor((localY - ROW_PADDING - inset) / ROW_HEIGHT);
             if (index < 0 || index >= rows.length) return false;
-            if (localY - ROW_PADDING - index * ROW_HEIGHT > ROW_HEIGHT) return false;
+            if (localY - ROW_PADDING - inset - index * ROW_HEIGHT > ROW_HEIGHT) return false;
 
             const row = rows[index];
             const showNav = propOn(this, PROP_SHOW_NAV);

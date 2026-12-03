@@ -292,3 +292,143 @@ export async function uploadChunked(file, {
     }
     return last;
 }
+
+/* ------------------------------- 开关行控件 ------------------------------- */
+// 用 ComfyUI 原生 DOM widget 承载开关行：点击是浏览器原生事件，不依赖画布命中测试、
+// 自绘重绘或 legacy widget 适配，Nodes 2.0 与经典画布下的交互完全一致。
+// 开关值存在 widget 自己的 getValue/setValue 里，互斥逻辑直接改 value 也会立即重绘。
+
+export const YUAN_SWITCH_TYPE = "yuan_switch_row";
+export const YUAN_SWITCH_ROW_HEIGHT = 64;
+export const YUAN_SWITCH_ON_COLOR = "#A855F7";
+
+const SWITCH_MARGIN = 12;
+const SWITCH_FONT_SIZE = 20;
+
+/** 建一行开关的 DOM 结构（圆角长条 + 名称 + 开/关 + 圆点）。 */
+function buildSwitchRow() {
+    const outline = window.LiteGraph?.WIDGET_OUTLINE_COLOR ?? "#666";
+    const background = window.LiteGraph?.WIDGET_BGCOLOR ?? "#222";
+
+    const rowEl = document.createElement("div");
+    Object.assign(rowEl.style, {
+        display: "flex",
+        alignItems: "center",
+        width: "100%",
+        height: `${YUAN_SWITCH_ROW_HEIGHT}px`,
+        padding: `0 ${SWITCH_MARGIN}px`,
+        boxSizing: "border-box",
+        cursor: "pointer",
+        userSelect: "none",
+        fontFamily: "inherit",
+    });
+
+    const bar = document.createElement("div");
+    Object.assign(bar.style, {
+        display: "flex",
+        alignItems: "center",
+        width: "100%",
+        height: `${YUAN_SWITCH_ROW_HEIGHT - 8}px`,
+        boxSizing: "border-box",
+        borderRadius: `${(YUAN_SWITCH_ROW_HEIGHT - 8) / 2}px`,
+        background,
+        border: `1px solid ${outline}`,
+        overflow: "hidden",
+    });
+
+    const labelEl = document.createElement("span");
+    Object.assign(labelEl.style, {
+        flex: "1 1 auto",
+        minWidth: "0",
+        paddingLeft: "14px",
+        overflow: "hidden",
+        whiteSpace: "nowrap",
+        textOverflow: "ellipsis",
+        fontSize: `${SWITCH_FONT_SIZE}px`,
+    });
+
+    const stateEl = document.createElement("span");
+    Object.assign(stateEl.style, {
+        flex: "0 0 auto",
+        marginRight: "8px",
+        fontSize: `${SWITCH_FONT_SIZE}px`,
+    });
+
+    const dotEl = document.createElement("span");
+    Object.assign(dotEl.style, {
+        flex: "0 0 auto",
+        width: `${YUAN_SWITCH_ROW_HEIGHT - 16}px`,
+        height: `${YUAN_SWITCH_ROW_HEIGHT - 16}px`,
+        marginRight: "8px",
+        boxSizing: "border-box",
+        borderRadius: "50%",
+        border: `1px solid ${outline}`,
+    });
+
+    bar.append(labelEl, stateEl, dotEl);
+    rowEl.appendChild(bar);
+    return { rowEl, labelEl, stateEl, dotEl };
+}
+
+/** 按当前状态刷新一行开关的外观。 */
+function paintSwitchRow(view, text, on) {
+    const textColor = window.LiteGraph?.WIDGET_TEXT_COLOR ?? "#DDD";
+    const secondary = window.LiteGraph?.WIDGET_SECONDARY_TEXT_COLOR ?? "#999";
+    view.labelEl.textContent = `${text ?? ""}`;
+    view.labelEl.style.color = on ? textColor : secondary;
+    view.stateEl.textContent = on ? "开" : "关";
+    view.stateEl.style.color = on ? textColor : secondary;
+    view.dotEl.style.background = on ? YUAN_SWITCH_ON_COLOR : "#333";
+}
+
+/**
+ * 创建开关行控件。
+ * @param {object} node 所属节点
+ * @param {string} name 控件名（同时作为取值标识）
+ * @param {boolean} value 初始状态
+ * @param {(value: boolean) => void} callback 状态变化回调
+ * @param {object} options 额外选项（label / serialize）
+ */
+export function addSwitchWidget(node, name, value, callback, options = {}) {
+    if (!node?.addDOMWidget) return null;
+
+    const view = buildSwitchRow();
+    let current = !!value;
+    let text = options.label ?? name;
+    const paint = () => paintSwitchRow(view, text, current);
+
+    const widget = node.addDOMWidget(name, YUAN_SWITCH_TYPE, view.rowEl, {
+        serialize: options.serialize !== false,
+        hideOnZoom: false,
+        margin: 0,
+        getValue: () => current,
+        setValue: (next) => {
+            current = !!next;
+            paint();
+        },
+    });
+    if (!widget) return null;
+
+    widget.__yuanSwitch = true;
+    widget.serialize = options.serialize !== false;
+    widget.computeSize = (width) => [Number(width) || 0, YUAN_SWITCH_ROW_HEIGHT];
+    // 其它逻辑（互斥、选项改名）直接改 label 后调用它刷新文字
+    widget.__yuanPaint = () => {
+        if (widget.label) text = widget.label;
+        paint();
+    };
+
+    view.rowEl.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const oldValue = current;
+        const next = !oldValue;
+        widget.value = next; // 走 setValue：更新值并重绘
+        if (typeof callback === "function") callback(next);
+        node.onWidgetChanged?.(name, next, oldValue, widget);
+        node.graph?.incrementVersion?.();
+        node.setDirtyCanvas?.(true, true);
+    });
+
+    paint();
+    return widget;
+}

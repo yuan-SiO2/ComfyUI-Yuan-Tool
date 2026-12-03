@@ -134,7 +134,7 @@ class YUAN_TXTJsonExtractor:
                     "min": 0,
                     "step": 1,
                     "tooltip": "分镜模式：选择「编号」分镜（1 起）。档案模式：选择「档案选择」里的第几条（0 起，0=第一条），「档案」端口只输出该条的全名与描述。"
-                               "分镜序列输出：subject_definitions 定义段 + summary（固定前缀「[reference generation] A N-second continuous, cinematic sequence: 」+ 本镜「情节」原文，名称同样替换为 <Subject N>）+ retention_analysis（逐主体一行「<Subject 1> appears in [Shot 1], [Shot 2], from <Picture 2>.」，只列该主体真正出现的镜头，没出现的镜头不写、一条都没出现就不出行）+ detailed_description（首部两行风格头「目标视频为<整体风格>风格，角色一致性必须严格把控。画面质感：<画面质感>。」「场景：<Picture N>，<在场位置>。<运镜方式>」，空一行后接正文：首段为「[Shot 1] 正文」不带时间段，后续段为「[Shot N] At MM:SS.mmm, 正文」）+ 环境音 + BGM（名称→<Subject N>、说话者→<Subject N> (Sx)；镜头编号由本节点写，写手手写的编号一律丢弃）；定义行固定为「<Subject N> is the woman <名称> from <Picture 2>,<描述>.」（场景只有一张参考图 `<Picture 1>`，本镜提到的其他场景名（如绘卷层）也指向它、不写定义行，其描述写在 detailed_description 的场景行；角色带性别词 女→the woman、男→the man、无→the person，道具与情节衔接不带；引用图号 = Subject 号 + 1（场景开关关闭或无场景时不加）；名称取第一个分隔符前的部分，角色保留「补充：」内容、其余条目截断补充，无描述时省略逗号段；情节衔接整句当名称）；索引输出各档案 0 基序号，索引时长取「类型」时长，分镜类型取该分镜「类型」编码（文戏 0 / 武戏 1 / MV 2 / 其他 3）。"
+                               "分镜序列输出：subject_definitions 定义段 + summary（固定前缀「[reference generation] A N-second continuous, cinematic sequence: 」+ 本镜「情节」原文，名称同样替换为 <Subject N>）+ retention_analysis（逐主体一行「<Subject 1> appears in [Shot 1], [Shot 2], from <Picture 2>.」，只列该主体真正出现的镜头，没出现的镜头不写、一条都没出现就不出行）+ detailed_description（首部两行风格头「目标视频为<整体风格>风格，角色一致性必须严格把控。画面质感：<画面质感>。」「场景：<Picture N>，<在场位置>。光线：<光线锚>。<运镜方式>」（光线锚取自本镜场景档案，逐镜重复同一句，环境光不漂移），空一行后接正文：首段为「[Shot 1] 正文」不带时间段，后续段为「[Shot N] At MM:SS.mmm, 正文」）+ 环境音 + BGM（名称→<Subject N>、说话者→<Subject N> (Sx)；镜头编号由本节点写，写手手写的编号一律丢弃）；定义行固定为「<Subject N> is the woman <名称> from <Picture 2>,<描述>.」（场景只有一张参考图 `<Picture 1>`，本镜提到的其他场景名（如绘卷层）也指向它、不写定义行，其描述写在 detailed_description 的场景行；角色带性别词 女→the woman、男→the man、无→the person，道具与情节衔接不带；引用图号 = Subject 号 + 1（场景开关关闭或无场景时不加）；名称取第一个分隔符前的部分，各条档案都在「补充：」处截断（补充内容不进定义行），无描述时省略逗号段；情节衔接整句当名称）；索引输出各档案 0 基序号，索引时长取「类型」时长，分镜类型取该分镜「类型」编码（文戏 0 / 武戏 1 / MV 2 / 其他 3）。"
                 }),
                 "档案选择": (["角色档案", "音色档案", "道具档案", "场景档案"], {
                     "default": "角色档案",
@@ -510,14 +510,48 @@ class YUAN_TXTJsonExtractor:
         s = re.sub(r'[ \t]{2,}', " ", s).strip()
         return s.rstrip("。.；;，,、 \t")
 
+    LIGHT_HINT = re.compile(r'(light|glow|lantern|sunlight|sunset|dusk|dawn|night|neon|shadow|beam|haze|光|灯|色温|霞|夜|昼)', re.I)
+
     @classmethod
-    def _build_style_header(cls, style, texture, scene, place, camera, english=False):
-        """detailed_description 首部风格头（两行）：整体风格 + 画面质感 + 场景 + 在场位置 + 运镜方式。
+    def _scene_light_clause(cls, entry):
+        """从场景档案里取「光线锚」：跳过名称子句，取其后含光/色温/时段词的两条子句。
+        作用是让每条提示词的风格头都带同一句环境光，避免逐镜漂移（夜市 → 白天）。"""
+        text = cls._definition_text(entry, False)
+        if not text:
+            return ""
+        # 按标点切子句，再按「标签」挑：优先取「光线锚：」那句，人群层整句跳过（它可能写在光线锚之前）
+        chunks = [c for c in re.split(r'[。;；]', text) if c.strip()]
+        parts = [p.strip() for c in chunks for p in re.split(r'[，,]', c) if p.strip()]
+        LABEL = re.compile(r'^\s*(?:[\u4e00-\u9fa5]{2,4}|[A-Za-z ]{3,20})\s*[:：]')
+        picked = []
+        for i in range(1, len(parts)):
+            p = parts[i]
+            if re.match(r'^\s*(?:人群层|Crowd layer)', p):
+                continue
+            if re.search(r'光线锚|Light anchor', p):
+                picked = [re.sub(r'^\s*(?:光线锚|Light anchor)\s*[:：]\s*', '', p)]
+                nxt = parts[i + 1] if i + 1 < len(parts) else ""
+                if nxt and not LABEL.match(nxt) and cls.LIGHT_HINT.search(nxt):
+                    picked.append(nxt)
+                break
+        if not picked:
+            picked = [p for p in parts[1:]
+                      if cls.LIGHT_HINT.search(p)
+                      and not re.match(r'^\s*(?:人群层|Crowd layer)', p)][:2]
+        if not picked:
+            return ""
+        joiner = "， " if any(re.search(r'[\u4e00-\u9fff]', p) for p in picked) else ", "
+        return joiner.join(picked)
+
+    @classmethod
+    def _build_style_header(cls, style, texture, scene, place, camera, english=False, light=""):
+        """detailed_description 首部风格头（两行）：整体风格 + 画面质感 + 场景 + 在场位置 + 光线锚 + 运镜方式。
         中文模板：`目标视频为<整体风格>风格，角色一致性必须严格把控。画面质感：<画面质感>。`
-                  `场景：<场景>，<在场位置>。<运镜方式>`
+                  `场景：<场景>，<在场位置>。光线：<光线锚>。<运镜方式>`
         英文模板：`The target video is <整体风格>. Visual quality: <画面质感>.`
-                  `Stage: <场景>, <在场位置>. <运镜方式>`
+                  `Stage: <场景>, <在场位置>. Light: <光线锚>. <运镜方式>`
         缺哪项就省哪项（在场位置缺失时退回 `场景：<场景>。<运镜方式>`）；整体风格已带「风格」二字时不重复追加。
+        光线锚取自本镜「出现场景」的场景档案，逐镜重复同一句——这是环境光不漂移的唯一保证。
         场景/在场位置/运镜方式由调用方先按时间段规矩清洗、再做完角色/道具/场景名称替换。"""
         style = str(style or "").strip().rstrip("。.")
         texture = str(texture or "").strip().rstrip("。.")
@@ -534,6 +568,8 @@ class YUAN_TXTJsonExtractor:
                 line2.append("Stage: %s, %s." % (scene, place))
             elif scene or place:
                 line2.append("Stage: %s." % (scene or place))
+            if light:
+                line2.append("Light: %s." % light)
             if camera:
                 line2.append(camera if camera.endswith((".", "。")) else camera + ".")
         else:
@@ -546,6 +582,8 @@ class YUAN_TXTJsonExtractor:
                 line2.append("场景：%s，%s。" % (scene, place))
             elif scene or place:
                 line2.append("场景：%s。" % (scene or place))
+            if light:
+                line2.append("光线：%s。" % light)
             if camera:
                 line2.append(camera if camera.endswith(("。", ".")) else camera + "。")
         sep = " " if english else ""
@@ -569,7 +607,7 @@ class YUAN_TXTJsonExtractor:
 
     @classmethod
     def _definition_text(cls, text, keep_supplement):
-        """档案条目 → 定义描述：角色保留「补充」里的配装并去掉标记，其余截断补充。"""
+        """档案条目 → 定义描述：keep_supplement=False 时在「补充：」处截断；True 时保留其内容并去掉标记。"""
         text = str(text).strip().rstrip("。.")
         m = cls.SUPPLEMENT_RE.search(text)
         if not m:
@@ -615,10 +653,11 @@ class YUAN_TXTJsonExtractor:
     @classmethod
     def _subject_name(cls, kind, text):
         """主体条目 → (名称, 描述)：情节衔接整句当名称；其余沿用档案定义规矩
-        （角色保留「补充：」里的配装，道具在其处截断补充）。"""
+        （各条档案都在「补充：」处截断，补充内容不进定义行）。"""
         if kind == "衔接":
             return cls._definition_text(text, False), ""
-        return cls._definition_parts(text, kind == "角色")
+        # 角色也截断「补充」：补充里的配装不再进定义行（只保留主描述），改由参考图承担
+        return cls._definition_parts(text, False)
 
     @classmethod
     def _build_subject_line(cls, kind, text, subject_no, picture_no):
@@ -837,20 +876,27 @@ class YUAN_TXTJsonExtractor:
             if (tag, tag) not in forms:
                 forms.append((tag, tag))
 
-        # 收集所有候选命中：(台词目标位置, 说话者起点, 说话者终点, 替换终点, 标记)
+        # 收集候选：(目标位置, 起点, 终点, 替换终点, 标记, 能否发声, 引导句是否干净)
+        # 只认「音色档案里有的角色」作说话者（道具/场景不会说话）；引导句里若又出现另一个可发声角色，
+        # 这个候选记为不干净。选择顺序：能发声 > 引导句干净 > 离冒号最近。
+        voice_forms = {form for form, tag in forms if allowed is not None and tag in allowed}
         hits = []
         for form, tag in forms:
             for m in YUAN_TXTJsonExtractor._build_belong_pattern(form).finditer(text):
                 if mask is not None:
                     if any(mask[k] for k in range(m.start(1), m.end(1))):
                         continue
-                hits.append((m.end(), m.start(1), m.end(1), m.start(2), tag))
-        # 同一台词目标的候选者竞争：离冒号最近（起点最大）者胜，起点相同取名称更长者
-        by_target = {}
-        for end, s1, e1, s2, tag in hits:
-            cur = by_target.get(end)
-            if cur is None or (s1, e1) > (cur[1], cur[2]):
-                by_target[end] = (end, s1, e1, s2, tag)
+                guide = m.group(2) or ""
+                speaker_ok = allowed is None or tag in allowed
+                clean = not any(o in guide for o in voice_forms if o != form)
+                hits.append((m.end(), m.start(1), m.end(1), m.start(2), tag, speaker_ok, clean))
+        best_by_target = {}
+        for end, s1, e1, s2, tag, speaker_ok, clean in hits:
+            key = (1 if speaker_ok else 0, 1 if clean else 0, s1, e1)
+            cur = best_by_target.get(end)
+            if cur is None or key > cur[0]:
+                best_by_target[end] = (key, (end, s1, e1, s2, tag))
+        by_target = {end: val[1] for end, val in best_by_target.items()}
 
         # 兜底追溯：标准规则未命中的台词目标，从冒号往前追溯最近的未保护候选
         # 候选 pattern 含可选的已有 <Audio M>（重入时替换区间覆盖、重写编号）
@@ -945,6 +991,8 @@ class YUAN_TXTJsonExtractor:
         # 分镜模式：索引是分镜编号，档案端口输出整份档案（该端口在分镜模式下本就隐藏）
         档案 = (self._format_archive_entry(档案条目, 索引) if 模式 == "档案模式"
                 else self._list_to_lines(档案条目))
+        # 分镜模式才会赋值；档案模式也要走后续风格头，先给默认值免得未绑定
+        场景光线段 = ""
 
         # 档案编码：按「档案选择」输出对应编码（角色档案=0、音色档案=1、道具档案=2、场景档案=3）
         档案编码 = {
@@ -1076,7 +1124,9 @@ class YUAN_TXTJsonExtractor:
             # 风格头里的场景名：优先匹配到的场景档案名（保证能换成 <Picture 1>），其次「出现场景」原文
             场景名称 = (scene_names[idx] if 0 <= idx < len(scene_names) and scene_names[idx]
                         else (str(出现场景).strip() if isinstance(出现场景, str) and 出现场景.strip() else ""))
-            场景别名 = str(出现场景).strip() if isinstance(出现场景, str) and 出现场景.strip() else ""
+            # 光线锚：取本镜场景档案里的光/色温/时段子句，逐镜写进风格头（环境光不漂移）
+            场景光线段 = (self._scene_light_clause(场景档案数据[idx])
+                          if 0 <= idx < len(场景档案数据) else "")
 
             # 角色/道具/场景索引：对应档案的 0 基序号，未匹配为空；由对应输出开关控制，关时输出空文本
             角色索引 = ",".join(str(i) for i in char_indices) if 角色开关 else ""
@@ -1243,7 +1293,8 @@ class YUAN_TXTJsonExtractor:
         场景头 = self._replace_names(场景名称, pairs, 台词开关)
         在场位置头 = self._replace_names(self._clean_header_segment(在场位置), pairs, 台词开关)
         运镜方式头 = self._replace_names(self._clean_header_segment(运镜方式), pairs, 台词开关)
-        风格头 = self._build_style_header(整体风格, 画面质感头, 场景头, 在场位置头, 运镜方式头, 英文)
+        光线头 = self._replace_names(self._clean_header_segment(场景光线段), pairs, 台词开关)
+        风格头 = self._build_style_header(整体风格, 画面质感头, 场景头, 在场位置头, 运镜方式头, 英文, 光线头)
         段落 = []
         if definitions:
             段落.append(definitions.rstrip("\n"))

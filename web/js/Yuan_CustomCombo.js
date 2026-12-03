@@ -1,6 +1,8 @@
 // 「自定义选项」节点：编辑模式填写选项名称，选项模式按名称显示互斥开关（只能开启一个）。
 // 部件顺序：[模式, index(隐藏), text(隐藏), option1, pick1, option2, pick2, …]，名称框与开关同后缀一一对应。
 
+import { addSwitchWidget } from "./Yuan_Common.js";
+
 // app 实例可能挂在 comfyAPI.app.app 下
 const comfyAPI = window.comfyAPI ?? {};
 const app = comfyAPI.app?.app ?? comfyAPI.app;
@@ -98,6 +100,8 @@ function onYuanCustomComboCreated() {
         }
         enforceSingle();
         syncHeight();
+        // 选项名称 / 互斥状态可能刚被直接改写，重绘所有开关行
+        for (const w of widgets) w.__yuanPaint?.();
     };
 
     // 追加一行「名称框 + 开关」
@@ -133,8 +137,8 @@ function onYuanCustomComboCreated() {
             },
         });
 
-        const pickWidget = node.addWidget(
-            "toggle",
+        const pickWidget = addSwitchWidget(
+            node,
             `${PICK_PREFIX}${seq}`,
             false,
             (v) => {
@@ -143,8 +147,7 @@ function onYuanCustomComboCreated() {
                     for (const w of pickWidgets()) if (w !== pickWidget) w.value = false;
                 }
                 refresh();
-            },
-            { on: "Yes", off: "No" }
+            }
         );
         if (pickWidget) refresh();
     }
