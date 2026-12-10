@@ -1094,30 +1094,26 @@ class YUAN_TXTJsonExtractor:
                     if 0 <= i < len(道具档案数据) and 道具档案数据[i] is not None:
                         道具描述列表.append(str(道具档案数据[i]))
 
-            # 场景：优先取「分镜情节」条目的 出现场景（匹配不到再按标题智能匹配）
+            # 场景：与角色/道具走同一套解析——显式「出现场景」（字符串或列表）→ 标题前缀 → 正文匹配。
+            # 命中集合只算一次：既驱动「场景索引」端口，也驱动 <Picture 1> 定义，不再两套判定各算一遍。
             出现场景 = 情节条目.get("出现场景") if 情节条目 is not None else None
             scene_names = [self._extract_name(e) for e in (场景档案数据 if isinstance(场景档案数据, list) else [])]
-            idx = -1
-            if isinstance(出现场景, str) and 出现场景.strip() and scene_names:
-                target = 出现场景.strip()
-                for si, sname in enumerate(scene_names):
-                    if target == sname or (sname and (target in sname or sname in target)):
-                        idx = si
-                        break
-            if idx < 0:
-                idx = self._match_scene_index(matched_title, 场景档案数据)
-            场景描述 = ""
-            if idx >= 0 and isinstance(场景档案数据, list) and idx < len(场景档案数据) and 场景档案数据[idx] is not None:
-                场景描述 = str(场景档案数据[idx])
+            显式场景 = self._archive_indices_by_names(
+                [出现场景] if isinstance(出现场景, str) else 出现场景, scene_names) or []
+            标题场景 = self._match_scene_index(matched_title, 场景档案数据)
+            _文本角色, 文本场景 = self._find_appearing_indices(查找文本, [], scene_names)
+            场景序号 = list(显式场景)
+            for si in ([标题场景] if 标题场景 >= 0 else []) + list(文本场景):
+                if 0 <= si < len(scene_names) and si not in 场景序号:
+                    场景序号.append(si)
+            idx = 场景序号[0] if 场景序号 else -1
+            场景描述 = (str(场景档案数据[idx])
+                        if 0 <= idx < len(场景档案数据) and 场景档案数据[idx] is not None else "")
             # 场景参考图只有一张：本镜出现的所有场景名（主场景 + 正文/在场位置里提到的其他场景）
             # 都换成同一个 <Picture 1>，主体编号从 <Picture 2> 起，不会再多出第二张场景图
             场景槽 = []
             场景名列表 = []
             if 场景开关 and isinstance(场景档案数据, list) and scene_names:
-                _文本角色, 文本场景 = self._find_appearing_indices(查找文本, [], scene_names)
-                场景序号 = set(i for i in 文本场景 if 0 <= i < len(场景档案数据))
-                if 0 <= idx < len(场景档案数据):
-                    场景序号.add(idx)
                 场景名列表 = [scene_names[i] for i in sorted(场景序号) if scene_names[i]]
                 场景槽 = [(i, str(场景档案数据[i])) for i in sorted(场景序号)
                           if 场景档案数据[i] is not None]

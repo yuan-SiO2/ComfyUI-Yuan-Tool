@@ -30,11 +30,11 @@ class YuanTool:
             "required": {
                 "width": ("INT", {"default": 736, "min": 32, "max": 8192, "step": 32, "display_name": "宽度", "tooltip": "生成视频宽度（32 的倍数）"}),
                 "height": ("INT", {"default": 1280, "min": 32, "max": 8192, "step": 32, "display_name": "高度", "tooltip": "生成视频高度（32 的倍数）"}),
-                "frame_multiplier": ([1, 8, 16, 24, 32], {"default": 16, "display_name": "每图帧数", "tooltip": "每张图像的持续帧数（16 帧≈0.67 秒）；第一组额外 +1 帧用于 VAE 8 帧分组对齐"}),
+                "frame_multiplier": ([1, 8, 16, 24, 32], {"default": 16, "display_name": "每图帧数", "tooltip": "每张图像的持续帧数（16 帧≈0.67 秒）；设为 1 时严格一图一帧（输入几张就输出几帧，不做任何额外补帧）；大于 1 时第一组额外 +1 帧用于 VAE 8 帧分组对齐"}),
                 "list_mode": ("BOOLEAN", {"default": False, "label_on": "列表模式", "label_off": "单帧模式", "display_name": "输入模式", "tooltip": "开启：图像列表1..8 多路批量输入（每路最多 8 张、总共最多 8 张）；关闭：端口 1-8 逐张输入。端口均递进显示。"}),
             },
             "optional": {
-                "background": ("IMAGE", {"display_name": "背景", "tooltip": "视频背景图像（可留空），尾部附加 frame_multiplier 帧"}),
+                "background": ("IMAGE", {"display_name": "背景", "tooltip": "视频背景图像（可留空），背景帧排在最前；每图帧数为 1 时批次逐张各出 1 帧，大于 1 时只取第 1 张并附加 frame_multiplier 帧"}),
                 "1": ("IMAGE", {"display_name": "图像1", "tooltip": "第 1 张主体图像"}),
                 "2": ("IMAGE", {"display_name": "图像2", "tooltip": "第 2 张主体图像"}),
                 "3": ("IMAGE", {"display_name": "图像3", "tooltip": "第 3 张主体图像（1、2 连满后显示）"}),
@@ -77,8 +77,9 @@ class YuanTool:
         # 其他情况（非张量，或形状不符）按非空处理
         return False
 
-    def _iter_tensor_images(self, image_list, limit_per_list, prepare, target_size):
-        """从一个 image_list（tensor 或 list）中按上限取出最多 limit_per_list 张图像，经 prepare 后 yield。"""
+    def _iter_tensor_images(self, image_list, limit_per_list, prepare, target_size, preserve_full=True):
+        """从一个 image_list（tensor 或 list）中按上限取出最多 limit_per_list 张图像，经 prepare 后 yield。
+        preserve_full=True：等比缩放留白（主体）；False：铺满裁切（背景）。"""
         if image_list is None:
             return
         n = 0
@@ -87,7 +88,7 @@ class YuanTool:
             take = min(batch, limit_per_list)
             for i in range(take):
                 img = image_list[i] if image_list.ndim == 4 else image_list
-                yield prepare(img, target_size, preserve_full=True)
+                yield prepare(img, target_size, preserve_full=preserve_full)
                 n += 1
                 if n >= limit_per_list:
                     return
@@ -95,7 +96,7 @@ class YuanTool:
             for img in image_list:
                 if n >= limit_per_list:
                     return
-                yield prepare(img, target_size, preserve_full=True)
+                yield prepare(img, target_size, preserve_full=preserve_full)
                 n += 1
 
     def create_video(self, width, height, frame_multiplier, list_mode, **kwargs):
@@ -130,14 +131,15 @@ class YuanTool:
                     continue
                 subjects.append(prepare(image, target_size, preserve_full=True))
 
-        # 背景：空兜底图(筛选节点空输出)视为未接入——不产出背景帧，也不作为填充背景
+        # 背景：空兜底图(筛选节点空输出)视为未接入——不产出背景帧；
+        # 与主体共用同一条收集路径（背景铺满、主体留白），批次逐张保留，不做单张截断
         bg_is_empty = YuanTool._is_empty_fallback_image(background)
-        background_image = None if bg_is_empty else (
-            prepare(background, target_size, preserve_full=False) if background is not None else None
+        backgrounds = [] if bg_is_empty else list(
+            self._iter_tensor_images(background, LIMIT_PER_LIST, prepare, target_size, preserve_full=False)
         )
 
-        # 背景帧数与每图帧数一致；首帧额外 1 帧用于 VAE 8 帧分组对齐（无主体或帧数为 1 时无意义）
-        frames = self._expand_frames(subjects, background_image, frame_multiplier)
+        # 背景帧排在最前，主体帧按顺序接在后面；每图帧数=1 时就是一张图一帧
+        frames = self._expand_frames(subjects, backgrounds, frame_multiplier)
 
         # 有帧则堆叠输出；完全无有效输入时输出 1 张 64×64 全黑空图（与 GetImage 兜底一致）
         if frames:
@@ -219,23 +221,15 @@ class YuanTool:
         )
 
     @staticmethod
-    def _expand_frames(subjects, background, frame_multiplier):
-        """按每图帧数展开：背景帧排在最前（背景端口永远是输出的第一张），主体帧按顺序接在后面；
-        输出的第一组额外 +1 帧吸收 VAE 的独立首帧（frame 0 不参与 8 帧分组），使后续帧边界对齐 8 帧分组。"""
+    def _expand_frames(subjects, backgrounds, frame_multiplier):
+        """每张图固定 frame_multiplier 帧，只有输出的第一张额外 +1 帧——吸收 VAE 的独立首帧
+        （frame 0 不参与 8 帧分组），使后续帧边界对齐 8 帧分组。
+        每图帧数为 1 时不加这 1 帧：背景与主体一样一图一帧，输入几张图就输出几帧。"""
+        if frame_multiplier <= 1:
+            return list(backgrounds) + list(subjects)
         frames = []
-        first_group = True
-
-        # 背景：始终是输出的第一组帧
-        if background is not None:
-            extra = 1 if frame_multiplier > 1 else 0
-            frames.extend([background] * (frame_multiplier + extra))
-            first_group = False
-
-        for image in subjects:
-            extra = 1 if (first_group and frame_multiplier > 1) else 0
-            frames.extend([image] * (frame_multiplier + extra))
-            first_group = False
-
+        for i, image in enumerate(list(backgrounds) + list(subjects)):
+            frames.extend([image] * (frame_multiplier + (1 if i == 0 else 0)))
         return frames
 
 
