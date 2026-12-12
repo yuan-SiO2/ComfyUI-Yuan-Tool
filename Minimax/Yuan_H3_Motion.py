@@ -638,8 +638,6 @@ def _resize_guide(image, width, height):
 
 # 往返后色调回归次数（每次 = encode + decode + 像素域预补偿）
 TONE_CLOSURES = max(1, int(os.environ.get("YUAN_H3_TONE_CLOSURES", "1")))
-# 单次闭环允许的最大修正量，防止偶发极端画面把锚点拉飞
-TONE_MEAN_LIMIT = 0.06
 # 单次闭环允许的最大修正量。目标色调本身已被「参考带」限死，这里只防止
 # 极端画面（大片纯黑/纯白）让校正量爆掉，因此给得比较宽。
 TONE_MEAN_LIMIT = 0.25
@@ -659,13 +657,6 @@ def _tone_stats(pix):
     return x.mean(0), x.std(0)
 
 
-def _tone_match(pix, mean, std):
-    """逐通道把 pix 的 mean/std 拉到目标值（幅度夹取，结果裁到 [0,1]）。"""
-    x = pix.float()
-    mu, sd = _tone_stats(x)
-    scale = (std.to(x) / sd.clamp_min(1e-4)).clamp(
-        1.0 - TONE_STD_LIMIT, 1.0 + TONE_STD_LIMIT)
-    shift = (mean.to(x) - mu).clamp(-TONE_MEAN_LIMIT, TONE_MEAN_LIMIT)
 def _tone_target(src, ref, pull=None, limit=None, relative=False):
     """锚点目标色调 = 链首参考 + pull·(本段源色调 − 参考)，再夹进硬边界。
 

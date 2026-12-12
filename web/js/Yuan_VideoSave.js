@@ -1,5 +1,5 @@
 /** Yuan Tool · 视频保存前端：高级设置折叠、格式参数显隐与播放预览窗口。 */
-import { chainCallback, getApi, hideWidget, showWidget, pruneHiddenWidgetPorts } from "./Yuan_Common.js";
+import { chainCallback, getApi, hideWidget, isV3NodesMode, showWidget, pruneHiddenWidgetPorts } from "./Yuan_Common.js";
 
 const { app } = window.comfyAPI.app;
 const api = getApi();
@@ -719,14 +719,20 @@ function createPlayer(node, scheduleFit) {
 
     // hideOnZoom: false —— 否则画布缩小到阈值以下（约 52%）前端会把这块 DOM 隐藏，预览画面就没了
     const widget = node.addDOMWidget("播放预览", "div", container, { serialize: false, hideOnZoom: false });
-    widget.computeSize = function (width) {
-        const nodeWidth = node.size?.[0] || width || 360;
-        const rowWidth = Math.max(10, nodeWidth - 30);
-        const stageHeight = Math.max(90, (rowWidth - 20) / state.aspect);
-        const height = Math.round(stageHeight + 52);
-        container.style.height = `${height}px`;
-        return [rowWidth, height];
-    };
+    // Nodes 2.0 前端把「有 computeSize」当作固定高度行：留着它预览行就被锁死高度，
+    // 不随节点拉高、底部留空白；只有在经典画布下才用 computeSize 按宽高比定节点高度。
+    if (!isV3NodesMode()) {
+        widget.computeSize = function (width) {
+            const nodeWidth = node.size?.[0] || width || 360;
+            const rowWidth = Math.max(10, nodeWidth - 30);
+            const stageHeight = Math.max(90, (rowWidth - 20) / state.aspect);
+            const height = Math.round(stageHeight + 52);
+            container.style.height = `${height}px`;
+            return [rowWidth, height];
+        };
+    }
+    // 最小尺寸 = 信息栏 22 + 间距 8 + 预览区 90 + 内边距 20；
+    // Nodes 2.0 下它作为可纵向伸展行的下限，剩余高度由预览区吃满。
     widget.computeLayoutSize = () => ({ minWidth: 300, minHeight: 140 });
 
     const player = {
@@ -839,6 +845,14 @@ function addVideoSaveUI(node) {
             }
             const size = node.computeSize([width, -1]);
             if (!Array.isArray(size)) {
+                return;
+            }
+            // Nodes 2.0：节点高度交给用户控制，预览行自己伸展吃满剩余空间；
+            // 这里只保证初始/内容变化时高度不低于最小内容高度，不压缩用户拉大的节点。
+            if (isV3NodesMode()) {
+                if (size[1] > (node.size[1] || 0) + 0.5) {
+                    node.size[1] = size[1];
+                }
                 return;
             }
             if (Math.abs((node.size[1] || 0) - size[1]) > 0.5) {
@@ -1033,8 +1047,13 @@ function addVideoSaveUI(node) {
             const width = node.size?.[0];
             if (width && node.computeSize) {
                 const size = node.computeSize([width, -1]);
-                if (Array.isArray(size) && Math.abs((node.size[1] || 0) - size[1]) > 0.5) {
-                    node.size[1] = size[1];
+                if (Array.isArray(size)) {
+                    const current = node.size[1] || 0;
+                    // Nodes 2.0 下存档高度是用户拉出来的，只补到最小内容高度，不回缩
+                    const target = isV3NodesMode() ? Math.max(current, size[1]) : size[1];
+                    if (Math.abs(current - target) > 0.5) {
+                        node.size[1] = target;
+                    }
                 }
             }
         } catch (_) {}

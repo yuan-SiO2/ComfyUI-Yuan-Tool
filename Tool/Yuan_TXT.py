@@ -36,17 +36,23 @@ QUOTE_PAIRS = [
     ('『', "』", 6),
 ]
 
+# 全部引号字符（含开/闭）：用于快速判断一次替换是否会改动引号配对结构
+_QUOTE_CHARS = frozenset(ch for op, cl, _ in QUOTE_PAIRS for ch in (op, cl))
+
 # 半角撇号作缩写/所有格（谢枕's、<Picture 1>'s、swordsman's）时不算引号边界；
 # 仅当前一字符属于下列「引号起始上下文」（空白或左括号/引号/分隔标点）时，才把它当引号处理
 APOSTROPHE_OPENER_CHARS = frozenset(" \t\r\n([{<“‘「『（【《，,:：;；、—")
 
 
 def _build_quote_protect_mask(text):
-    """返回与 text 等长的 bool 列表：True 表示该位置在引号对内部（台词保护，不替换）；False 表示可替换。"""
+    """返回与 text 等长的 bool 列表：True 表示该位置在引号对内部（台词保护，不替换）；False 表示可替换。
+
+    配对整个文本只做一次（O(n)），配对得到的区间最后一次性并集上色。旧实现每闭合一对就
+    逐字符写 mask，嵌套引号（「「「…」」」）下是 O(n²)：8k 字符要 200ms 以上。
+    """
     n = len(text)
-    mask = [False] * n
     if n == 0:
-        return mask
+        return []
 
     opening_map = {}
     closing_map = {}
@@ -56,6 +62,7 @@ def _build_quote_protect_mask(text):
 
     # 栈：存 (rank, closing_char, start_idx)
     stack = []
+    spans = []          # 命中区间 [start, end]（含两端），稍后统一并集上色
     i = 0
     while i < n:
         ch = text[i]
@@ -69,9 +76,7 @@ def _build_quote_protect_mask(text):
                 expected_rank = 1 if ch == '"' else 2
                 if stack and stack[-1][0] == expected_rank:
                     _rank, _cl, start = stack.pop()
-                    # 把 [start, i] 全部标记为台词内部（含引号自身）
-                    for k in range(start, i + 1):
-                        mask[k] = True
+                    spans.append((start, i))
                     i += 1
                     continue
             (closing_char, rank) = opening_map[ch][0]
@@ -87,13 +92,33 @@ def _build_quote_protect_mask(text):
                     break
             if found is not None:
                 _rank, _cl, start = stack.pop(found)
-                for k in range(start, i + 1):
-                    mask[k] = True
+                spans.append((start, i))
                 i += 1
                 continue
         # 普通字符或找不到对应开引号的闭引号：跳过
         i += 1
     # 文本结束后仍留在栈中的未闭合开引号：不标记（按正常文本处理）
+    if not spans:
+        return [False] * n
+
+    mask = [False] * n
+    # 区间总长不大时直接切片上色（C 层 memcpy）；嵌套极深时改用差分数组，避免 O(n²) 的写入量
+    covered = 0
+    for a, b in spans:
+        covered += b - a + 1
+    if covered <= 4 * n:
+        for a, b in spans:
+            mask[a:b + 1] = [True] * (b - a + 1)
+        return mask
+    diff = [0] * (n + 1)
+    for a, b in spans:
+        diff[a] += 1
+        diff[b + 1] -= 1
+    acc = 0
+    for k in range(n):
+        acc += diff[k]
+        if acc > 0:
+            mask[k] = True
     return mask
 
 
@@ -105,8 +130,7 @@ def _build_dialogue_protect_mask(text):
     """完整台词保护掩码：引号对内部 + <d>...</d> 标签内部（含标签自身）。"""
     mask = _build_quote_protect_mask(text)
     for m in DIALOGUE_TAG_RE.finditer(text):
-        for k in range(m.start(), m.end()):
-            mask[k] = True
+        mask[m.start():m.end()] = [True] * (m.end() - m.start())
     return mask
 
 
@@ -348,27 +372,22 @@ class YUAN_TXTJsonExtractor:
         for name, ntype, idx, m in all_names:
             if m == 0 or m > n:
                 continue
-            i = 0
-            while i <= n - m:
-                # 窗口内有保护或已消费位置则跳过
-                blocked = False
-                for k in range(m):
-                    if mask[i + k] or consumed[i + k]:
-                        blocked = True
-                        break
-                if not blocked and text[i:i + m] == name:
-                    pos = i
-                    if ntype == 'char':
-                        if idx not in char_found:
-                            char_found[idx] = pos
-                    else:
-                        if idx not in prop_found:
-                            prop_found[idx] = pos
-                    for k in range(m):
-                        consumed[i + k] = True
-                    i += m
+            pos = 0
+            while True:
+                i = text.find(name, pos)      # C 层扫描，替代逐字符 + 每窗口 m 次掩码检查
+                if i < 0:
+                    break
+                if any(mask[i:i + m]) or any(consumed[i:i + m]):
+                    pos = i + 1
+                    continue
+                if ntype == 'char':
+                    if idx not in char_found:
+                        char_found[idx] = i
                 else:
-                    i += 1
+                    if idx not in prop_found:
+                        prop_found[idx] = i
+                consumed[i:i + m] = [True] * m
+                pos = i + m
 
         char_indices = [idx for idx, _ in sorted(char_found.items(), key=lambda x: x[1])]
         prop_indices = [idx for idx, _ in sorted(prop_found.items(), key=lambda x: x[1])]
@@ -735,12 +754,18 @@ class YUAN_TXTJsonExtractor:
     def _replace_names(text, pairs, protect):
         """名称 → <Subject N>（场景名 → <Picture 1>）：pairs 按最长优先排好；台词保护开启时引号对与 <d> 内不替换。
         detailed_description 与 summary（「情节」）共用这一份替换规则。"""
-        for name, tag in pairs:
-            if protect:
-                text = YUAN_TXTReplace._replace_with_protect(
-                    text, name, tag, _build_dialogue_protect_mask(text))
-            else:
+        if not protect:
+            for name, tag in pairs:
                 text = text.replace(name, tag)
+            return text
+        # 与「文本批量替换」同一策略：名称/标签不含引号时配对结构不变，掩码只建一次、随后按位移复用
+        mask = _build_dialogue_protect_mask(text)
+        for name, tag in pairs:
+            if ("'" in text
+                    or not YUAN_TXTReplace._structure_stable(name)
+                    or not YUAN_TXTReplace._structure_stable(tag)):
+                mask = _build_dialogue_protect_mask(text)
+            text, mask = YUAN_TXTReplace._replace_with_protect_masked(text, name, tag, mask)
         return text
 
     @classmethod
@@ -1604,41 +1629,69 @@ class YUAN_TXTReplace:
     OUTPUT_NODE = True
 
     @staticmethod
-    def _replace_with_protect(text, find_str, replace_str, mask):
-        """仅在 mask[i]==False 的位置允许替换 find_str -> replace_str；find_str 任一字符被保护则整段跳过。"""
-        if not find_str:
-            return text
+    def _replace_scan(text, find_str, replace_str, mask):
+        """核心扫描：返回 (替换后的文本, 命中起点列表)。
+
+        用 str.find（C 层）定位候选，再用 any(mask[i:i+m]) 判断整段是否可替换——旧实现逐字符循环、
+        每个位置还要再扫 m 个掩码位，在长文本 + 多条替换规则下是 O(n·k·m)。
+        """
         m = len(find_str)
         n = len(text)
         if m == 0 or m > n:
-            return text
+            return text, []
         out = []
-        i = 0
-        while i <= n - m:
-            # 先快速判断窗口内是否存在任何被保护字符；无则再做字符串全等比较（避免含中文大窗口时重复切片）
-            window_protected = False
-            for k in range(m):
-                if mask[i + k]:
-                    window_protected = True
-                    break
-            if not window_protected and text[i:i + m] == find_str:
-                out.append(replace_str)
-                i += m
+        spans = []
+        pos = 0
+        search = 0
+        while True:
+            i = text.find(find_str, search)
+            if i < 0:
+                break
+            if any(mask[i:i + m]):
+                search = i + 1
                 continue
-            out.append(text[i])
-            i += 1
-        # 末尾剩余字符
-        while i < n:
-            out.append(text[i])
-            i += 1
-        return "".join(out)
+            out.append(text[pos:i])
+            out.append(replace_str)
+            spans.append(i)
+            pos = i + m
+            search = pos
+        if not spans:
+            return text, []
+        out.append(text[pos:])
+        return "".join(out), spans
+
+    @staticmethod
+    def _replace_with_protect(text, find_str, replace_str, mask):
+        """仅在 mask[i]==False 的位置允许替换 find_str -> replace_str；find_str 任一字符被保护则整段跳过。"""
+        return YUAN_TXTReplace._replace_scan(text, find_str, replace_str, mask)[0]
+
+    @staticmethod
+    def _replace_with_protect_masked(text, find_str, replace_str, mask):
+        """同 _replace_with_protect，但同时返回随替换同步位移的掩码（供同一掩码连续替换时复用）。"""
+        new_text, spans = YUAN_TXTReplace._replace_scan(text, find_str, replace_str, mask)
+        m = len(find_str)
+        if not spans or len(replace_str) == m:
+            return new_text, mask
+        new_mask = []
+        prev = 0
+        for i in spans:
+            new_mask.extend(mask[prev:i])
+            new_mask.extend([False] * len(replace_str))
+            prev = i + m
+        new_mask.extend(mask[prev:])
+        return new_text, new_mask
+
+    @staticmethod
+    def _structure_stable(s):
+        """替换串是否不含引号/台词标签：不含则引号配对结构不变，旧掩码可以位移复用。"""
+        return _QUOTE_CHARS.isdisjoint(s) and "<d>" not in s
 
     def replace_text(self, text, 查找文本, 替换文本, 台词开关):
         # splitlines 同时兼容 LF/CRLF，避免 \r 残留在查找串里导致匹配失败
         find_lines = 查找文本.splitlines()
         replace_lines = 替换文本.splitlines()
 
-        # 台词开关：开启时逐轮以当前文本重建保护掩码进行保护替换
+        # 台词开关：开启时用引号保护掩码做替换；掩码在结构可能变化时才重建（见下方）
         protect = bool(台词开关)
 
         # 配对查找/替换，过滤空查找串
@@ -1654,12 +1707,20 @@ class YUAN_TXTReplace:
         pairs.sort(key=lambda x: -len(x[0]))
 
         result = text
-        for find_str, replace_str in pairs:
-            if protect:
-                result = YUAN_TXTReplace._replace_with_protect(result, find_str, replace_str,
-                                                                _build_quote_protect_mask(result))
-            else:
+        if not protect:
+            for find_str, replace_str in pairs:
                 result = result.replace(find_str, replace_str)
+            return (result,)
+
+        # 掩码只在引号结构可能变化时重建：替换串不含引号时，配对关系不变，只需随长度位移。
+        # 半角撇号 ' 的「缩写/所有格」判定依赖相邻字符，出现它时保守地逐轮重建。
+        mask = _build_quote_protect_mask(result)
+        for find_str, replace_str in pairs:
+            if ("'" in result
+                    or not YUAN_TXTReplace._structure_stable(find_str)
+                    or not YUAN_TXTReplace._structure_stable(replace_str)):
+                mask = _build_quote_protect_mask(result)
+            result, mask = YUAN_TXTReplace._replace_with_protect_masked(result, find_str, replace_str, mask)
 
         return (result,)
 

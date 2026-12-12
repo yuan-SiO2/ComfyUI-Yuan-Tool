@@ -63,8 +63,10 @@ export function setSlotName(slot, name) {
  * 某个控件是否已挂载 DOM」，否则占位端口的清理会随挂载时机不同而静默失效。
  */
 let v3ModeCache = null;
+let v3ProbeAt = 0;
 export function isV3NodesMode() {
-    if (v3ModeCache !== null) return v3ModeCache;
+    // 只永久缓存「是」：首帧可能还没有 comfy-node 元素，把「否」缓存下来会让 V3 分支永久失效
+    if (v3ModeCache === true) return true;
     let v3 = false;
     try {
         if (window.LiteGraph && window.LiteGraph.vueNodesMode) v3 = true;
@@ -72,8 +74,15 @@ export function isV3NodesMode() {
     if (!v3) {
         try { v3 = !!document.querySelector("comfy-node"); } catch (_) {}
     }
-    v3ModeCache = v3;
-    return v3;
+    if (v3) {
+        v3ModeCache = true;
+        return true;
+    }
+    const now = Date.now();
+    if (v3ModeCache === false && now - v3ProbeAt < 500) return false;
+    v3ModeCache = false;
+    v3ProbeAt = now;
+    return false;
 }
 
 /**
